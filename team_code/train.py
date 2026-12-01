@@ -151,6 +151,9 @@ def main():
   parser.add_argument('--v2xstate_basis_source', type=str, default=config.v2xstate_basis_source, choices=['state', 'feature', 'concat'])
   parser.add_argument('--v2xstate_mask_weight', type=float, default=config.v2xstate_mask_weight)
   parser.add_argument('--v2xstate_gate_weight', type=float, default=config.v2xstate_gate_weight)
+  parser.add_argument('--use_v2xs_planner', type=int, default=config.use_v2xs_planner,
+                      help='V2XState planner v2 (HANDOVER 15041): replaces the trunk decoder; tokens when use_v2x.')
+  parser.add_argument('--v2xs_splat_sigma', type=float, default=config.v2xs_splat_sigma)
   parser.add_argument('--use_v2x_bev', type=int, default=config.use_v2x_bev,
                       help='Late fusion: rasterise the received vehicle states into extra lidar-BEV channels (input level, no decoder tokens).')
   parser.add_argument('--v2x_freeze_base', type=int, default=config.v2x_freeze_base,
@@ -555,7 +558,7 @@ def main():
     config.detailed_loss_weights['loss_ddbm_reg'] = 1.0
     config.detailed_loss_weights['loss_ddbm_cls'] = 1.0
     config.detailed_loss_weights['loss_checkpoint'] = 0.0
-  if getattr(config, 'use_v2xstate_head', 0):   # original V2XState aux losses, relative to loss_checkpoint 1.0 (normalised with the rest)
+  if getattr(config, 'use_v2xstate_head', 0) or getattr(config, 'use_v2xs_planner', 0):   # original V2XState aux losses, relative to loss_checkpoint 1.0 (normalised with the rest)
     config.detailed_loss_weights['loss_v2xs_mask'] = float(config.v2xstate_mask_weight)
     config.detailed_loss_weights['loss_v2xs_gate'] = float(config.v2xstate_gate_weight)
   # Auxiliary V2X losses only count when their head exists; otherwise their 1.0 entries would shrink every other weight

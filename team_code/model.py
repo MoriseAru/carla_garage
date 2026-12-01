@@ -505,7 +505,34 @@ class LidarCenterNet(nn.Module):
     if self.config.multi_wp_output:
       self.selection_loss = nn.BCEWithLogitsLoss()
 
+    if getattr(self.config, 'use_v2xs_planner', 0):
+      # V2XState planner v2 (HANDOVER 15041): replaces the TF++ trunk decoder, GRU / V2XState head and target-speed MLP.
+      # The planner reads bev_feature_grid + detached CenterNet / BEV-semantic outputs; tokens only when use_v2x.
+      from v2xs_planner import V2XSPlanner, metric_grid   # pylint: disable=import-outside-toplevel
+      assert self.config.backbone == 'transFuser' and self.config.use_controller_input_prediction
+      assert not (self.config.use_wp_gru or self.config.tp_attention or getattr(self.config, 'use_v2xstate_head', 0)
+                  or getattr(self.config, 'use_bridgedrive', 0) or self.v2x_adapter_on or self.dual_head)
+      for name in ('join', 'change_channel', 'encoder_pos_encoding', 'extra_sensor_pos_embed', 'extra_sensor_encoder',
+                   'velocity_normalization', 'checkpoint_query', 'checkpoint_decoder', 'target_speed_network', 'tp_encoder',
+                   'tp_pos_embed', 'coop_proj', 'coop_slot_embedding', 'coop_null', 'hidden_hazard_head', 'hidden_reg_head',
+                   'v2xstate_head', 'wp_query'):
+        if hasattr(self, name):
+          delattr(self, name)
+      gh = gw = int(self.config.lidar_resolution_height // self.config.bev_down_sample_factor)
+      # fork layout (tools/bridgedrive_smoke.py check 1): column = x forward, row = y right, both ascending
+      gf, gl = metric_grid(gh, gw, self.config.min_x, self.config.max_x, self.config.min_y, self.config.max_y, x_axis='col')
+      self.v2xs_planner = V2XSPlanner(
+          feature_dim=self.config.bev_features_chanels, grid_forward=gf, grid_lateral=gl, use_tokens=bool(self.config.use_v2x),
+          num_speed_classes=len(self.config.target_speeds), traj_points=self.config.predict_checkpoint_len,
+          d_model=self.config.gru_input_size, num_layers=self.config.num_transformer_decoder_layers,
+          num_heads=self.config.num_decoder_heads, num_basis=self.config.v2xstate_num_basis,
+          basis_temperature=self.config.v2xstate_temperature, v2x_k=self.config.v2x_k,
+          state_dim=self.config.v2x_state_dim, token_xy_scale=32.0,
+          splat_sigma=float(getattr(self.config, 'v2xs_splat_sigma', 2.0)))
+
   def reset_parameters(self):
+    if getattr(self.config, 'use_v2xs_planner', 0):
+      return
     if self.config.use_wp_gru:
       nn.init.uniform_(self.wp_query)
     if self.config.use_controller_input_prediction:
@@ -577,6 +604,10 @@ class LidarCenterNet(nn.Module):
     else:
       raise ValueError('The chosen vision backbone does not exist. '
                        'The options are: transFuser, aim, bev_encoder')
+
+    if getattr(self.config, 'use_v2xs_planner', 0):
+      return self._forward_v2xs_planner(bev_feature_grid, image_feature_grid, target_point, ego_vel, command,
+                                        coop_states, coop_mask)
 
     pred_wp = None
     pred_target_speed = None
@@ -750,6 +781,26 @@ class LidarCenterNet(nn.Module):
 
     return pred_wp, pred_target_speed, pred_checkpoint, pred_semantic, pred_bev_semantic, pred_depth, \
       pred_bounding_box, attention_weights, pred_wp_1, selected_path
+
+  def _forward_v2xs_planner(self, bev_feature_grid, image_feature_grid, target_point, ego_vel, command, coop_states,
+                            coop_mask, splat_off=False):
+    """HANDOVER 15041 planner path; returns the same 10-tuple as forward (pred_target_speed = logits)."""
+    from v2xstate_head import tfpp_occupancy_inputs   # pylint: disable=import-outside-toplevel
+    pl = self.v2xs_planner
+    pred_bounding_box = self.head(bev_feature_grid)
+    pred_bev_semantic = self.bev_semantic_decoder(bev_feature_grid) * self.valid_bev_pixels
+    objects, drivable = tfpp_occupancy_inputs(pred_bounding_box, pred_bev_semantic, self.valid_bev_pixels,
+                                              (pl.height, pl.width))
+    tp = target_point[:, :2]
+    state = pl.state(ego_vel, command)
+    tokens = mask = None
+    if pl.use_tokens and coop_states is not None:
+      tokens, mask = coop_states, coop_mask
+    self._v2xs = pl(bev_feature_grid, pl.occupancy(objects, drivable, tp), state, tp, tokens, mask, splat_off=splat_off)
+    pred_semantic = self.semantic_decoder(image_feature_grid) if self.config.use_semantic else None
+    pred_depth = torch.sigmoid(self.depth_decoder(image_feature_grid)).squeeze(1) if self.config.use_depth else None
+    return None, self._v2xs['speed_logits'], self._v2xs['checkpoints'], pred_semantic, pred_bev_semantic, pred_depth, \
+      pred_bounding_box, None, None, None
 
   def compute_loss(self, pred_wp, pred_target_speed, pred_checkpoint, pred_semantic, pred_bev_semantic, pred_depth,
                    pred_bounding_box, pred_wp_1, selected_path, waypoint_label, target_speed_label, checkpoint_label,
