@@ -528,7 +528,8 @@ class LidarCenterNet(nn.Module):
           num_heads=self.config.num_decoder_heads, num_basis=self.config.v2xstate_num_basis,
           basis_temperature=self.config.v2xstate_temperature, v2x_k=self.config.v2x_k,
           state_dim=self.config.v2x_state_dim, token_xy_scale=32.0,
-          splat_sigma=float(getattr(self.config, 'v2xs_splat_sigma', 2.0)))
+          splat_sigma=float(getattr(self.config, 'v2xs_splat_sigma', 2.0)),
+          traj_decoder=getattr(self.config, 'v2xs_traj_decoder', 'direct'), gru_hidden=self.config.gru_hidden_size)
 
   def reset_parameters(self):
     if getattr(self.config, 'use_v2xs_planner', 0):

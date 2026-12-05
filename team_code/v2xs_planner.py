@@ -23,6 +23,15 @@ Structure (names follow HANDOVER 15041 section "规划器结构"):
      transformer_decoder_join settings (d 256, 8 heads, 6 layers, GELU, LayerNorm); speed query -> MLP -> target-speed
      logits; trajectory query -> MLP -> traj_points x 2 route checkpoints (metres, perception's ego frame).
 Base = the same module with use_tokens=False: no token encoder, no cross-attention, no splat (A = A_b), no S in K/V.
+
+Opt-in additions (HANDOVER 15428 fixes, approved by the user 2026-12-05; all off by default, so v2 checkpoints load strict):
+  F1 context_dim > 0: the host's fused bottleneck feature (B, context_dim, h, w), 1x1-projected + 2D sine PE, joins the
+     decoder K/V (LEAD: the 512-ch bev_features its own PlanningDecoder reads).
+  F2 extra_tp: previous / next target point tokens (metres / 32) join the K/V; radar_dim > 0: the host's radar query
+     features (B, Q, radar_dim) + an MLP encoding of their (x, y) / 32 join the K/V (LEAD: 20 radar queries).
+  F3 traj_decoder='gru': traj_points trajectory queries instead of one; their decoder outputs drive a GRU whose initial
+     hidden state is Linear(target point), each step regresses a 2D offset, cumulative sum -> checkpoints (TF++'s
+     GRUWaypointsPredictorInterFuser, gru_hidden 64).
 """
 import math
 
@@ -88,7 +97,8 @@ class V2XSPlanner(nn.Module):
   def __init__(self, feature_dim, grid_forward, grid_lateral, use_tokens, num_speed_classes=8, traj_points=10,
                d_model=256, num_layers=6, num_heads=8, num_basis=4, basis_temperature=0.5, state_hidden_dim=96,
                num_commands=7, gate_prior_alpha=0.9, gate_prior_sigma=0.7, occupancy_channels=6, v2x_k=16, state_dim=7,
-               token_xy_scale=32.0, splat_sigma=2.0, max_range=None):
+               token_xy_scale=32.0, splat_sigma=2.0, max_range=None, context_dim=0, extra_tp=False, radar_dim=0,
+               traj_decoder='direct', gru_hidden=64):
     super().__init__()
     self.use_tokens, self.num_basis, self.num_commands, self.traj_points = bool(use_tokens), num_basis, num_commands, traj_points
     self.basis_temperature, self.gate_prior_alpha, self.gate_prior_sigma = basis_temperature, gate_prior_alpha, max(gate_prior_sigma, 1e-3)
@@ -150,10 +160,30 @@ class V2XSPlanner(nn.Module):
     self.type_embedding = nn.Embedding(3, d_model)   # 0 BEV, 1 ego status, 2 state token
     layer = nn.TransformerDecoderLayer(d_model, num_heads, activation=nn.GELU(), batch_first=True)
     self.decoder = nn.TransformerDecoder(layer, num_layers=num_layers, norm=nn.LayerNorm(d_model))
-    self.queries = nn.Parameter(torch.zeros(1, 2, d_model))   # [speed, trajectory]
+    assert traj_decoder in ('direct', 'gru'), traj_decoder
+    self.traj_decoder = traj_decoder
+    n_traj_q = 1 if traj_decoder == 'direct' else traj_points
+    self.queries = nn.Parameter(torch.zeros(1, 1 + n_traj_q, d_model))   # [speed, trajectory x n_traj_q]
     nn.init.normal_(self.queries, std=0.02)
     self.speed_head = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(inplace=True), nn.Linear(d_model, num_speed_classes))
-    self.traj_head = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(inplace=True), nn.Linear(d_model, traj_points * 2))
+    if traj_decoder == 'direct':
+      self.traj_head = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(inplace=True), nn.Linear(d_model, traj_points * 2))
+    else:   # F3
+      self.traj_gru = nn.GRU(input_size=d_model, hidden_size=gru_hidden, batch_first=True)
+      self.traj_tp_encoder = nn.Linear(2, gru_hidden)
+      self.traj_out = nn.Linear(gru_hidden, 2)
+
+    # --- F1 / F2 extra decoder K/V
+    self.context_dim, self.extra_tp, self.radar_dim = int(context_dim), bool(extra_tp), int(radar_dim)
+    if self.context_dim > 0:
+      self.context_proj = nn.Conv2d(self.context_dim, d_model, kernel_size=1)
+    if self.extra_tp:
+      self.tp_extra_encoder = nn.Linear(2, d_model)
+    if self.radar_dim > 0:
+      self.radar_proj = nn.Linear(self.radar_dim, d_model)
+      self.radar_pos = nn.Sequential(nn.Linear(2, d_model), nn.ReLU(inplace=True), nn.Linear(d_model, d_model))
+    if self.context_dim > 0 or self.extra_tp or self.radar_dim > 0:
+      self.type_embedding_extra = nn.Embedding(4, d_model)   # 0 context, 1 previous tp, 2 next tp, 3 radar
 
   # ------------------------------------------------------------------------------------------------------------ inputs
   def box_map(self, centre, half_x, half_y):
@@ -202,7 +232,8 @@ class V2XSPlanner(nn.Module):
     return alpha, inside, a_v
 
   # ----------------------------------------------------------------------------------------------------------- forward
-  def forward(self, bev_feature, occupancy, state, target_point, tokens=None, token_mask=None, splat_off=False):
+  def forward(self, bev_feature, occupancy, state, target_point, tokens=None, token_mask=None, splat_off=False,
+              context=None, target_point_previous=None, target_point_next=None, radar_features=None, radar_xy=None):
     bs, _, h, w = bev_feature.shape
     assert (h, w) == (self.height, self.width), f'BEV {h}x{w} != planner grid {self.height}x{self.width}'
     occ = F.relu(self.bn_pre_1(self.conv_pre_1(occupancy)))
@@ -243,12 +274,31 @@ class V2XSPlanner(nn.Module):
     status_in = torch.cat([state[:, 0:1] / 10.0, state[:, 3:2 + self.num_commands], target_point.float()[:, :2] / 32.0], dim=1)
     status_tok = (self.status_encoder(status_in) + self.type_embedding.weight[1])[:, None]
     memory = [bev_tok, status_tok]
+    if self.context_dim > 0:   # F1
+      assert context is not None and context.shape[1] == self.context_dim, 'context_dim > 0 needs the context feature'
+      c = self.context_proj(context)
+      ch, cw = c.shape[-2:]
+      memory.append(c.flatten(2).transpose(1, 2) + sine_pos_2d(self.d_model, ch, cw, c.device, c.dtype)[None]
+                    + self.type_embedding_extra.weight[0])
+    if self.extra_tp:   # F2
+      assert target_point_previous is not None and target_point_next is not None
+      memory.append(self.tp_extra_encoder(target_point_previous.float()[:, None, :2] / 32.0) + self.type_embedding_extra.weight[1])
+      memory.append(self.tp_extra_encoder(target_point_next.float()[:, None, :2] / 32.0) + self.type_embedding_extra.weight[2])
+    if self.radar_dim > 0:   # F2
+      assert radar_features is not None and radar_xy is not None
+      memory.append(self.radar_proj(radar_features.float()) + self.radar_pos(radar_xy.float() / 32.0)
+                    + self.type_embedding_extra.weight[3])
     if self.use_tokens:
       memory.append(enc + self.type_embedding.weight[2])
     memory = torch.cat(memory, dim=1)
     out_q = self.decoder(self.queries.expand(bs, -1, -1), memory)
     speed_logits = self.speed_head(out_q[:, 0])
-    checkpoints = self.traj_head(out_q[:, 1]).view(bs, self.traj_points, 2)
+    if self.traj_decoder == 'direct':
+      checkpoints = self.traj_head(out_q[:, 1]).view(bs, self.traj_points, 2)
+    else:   # F3: TF++ GRUWaypointsPredictorInterFuser on the traj_points trajectory queries
+      h0 = self.traj_tp_encoder(target_point.float()[:, :2])[None]
+      seq, _ = self.traj_gru(out_q[:, 1:], h0.contiguous())
+      checkpoints = torch.cumsum(self.traj_out(seq), dim=1)
     out = dict(checkpoints=checkpoints, speed_logits=speed_logits, gate=gate, attention=attention,
                attention_basis=a_b.clamp(0.0, 1.0), attention_vehicle=a_v, alpha=alpha, inside=inside, lam=lam,
                num_bev_tokens=th * tw)

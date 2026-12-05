@@ -154,6 +154,8 @@ def main():
   parser.add_argument('--use_v2xs_planner', type=int, default=config.use_v2xs_planner,
                       help='V2XState planner v2 (HANDOVER 15041): replaces the trunk decoder; tokens when use_v2x.')
   parser.add_argument('--v2xs_splat_sigma', type=float, default=config.v2xs_splat_sigma)
+  parser.add_argument('--v2xs_traj_decoder', type=str, default=config.v2xs_traj_decoder, choices=['direct', 'gru'],
+                      help="'gru' = HANDOVER 15428 F3: traj_points queries -> TF++'s target-point GRU + cumulative sum.")
   parser.add_argument('--use_v2x_bev', type=int, default=config.use_v2x_bev,
                       help='Late fusion: rasterise the received vehicle states into extra lidar-BEV channels (input level, no decoder tokens).')
   parser.add_argument('--v2x_freeze_base', type=int, default=config.v2x_freeze_base,
