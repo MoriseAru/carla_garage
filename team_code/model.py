@@ -529,7 +529,9 @@ class LidarCenterNet(nn.Module):
           basis_temperature=self.config.v2xstate_temperature, v2x_k=self.config.v2x_k,
           state_dim=self.config.v2x_state_dim, token_xy_scale=32.0,
           splat_sigma=float(getattr(self.config, 'v2xs_splat_sigma', 2.0)),
-          traj_decoder=getattr(self.config, 'v2xs_traj_decoder', 'direct'), gru_hidden=self.config.gru_hidden_size)
+          traj_decoder=getattr(self.config, 'v2xs_traj_decoder', 'direct'), gru_hidden=self.config.gru_hidden_size,
+          context_dim=self.backbone.num_features if getattr(self.config, 'v2xs_context_kv', 0) else 0,
+          extra_tp=bool(getattr(self.config, 'v2xs_status_kv', 0)), radar_dim=0)
 
   def reset_parameters(self):
     if getattr(self.config, 'use_v2xs_planner', 0):
@@ -608,7 +610,8 @@ class LidarCenterNet(nn.Module):
 
     if getattr(self.config, 'use_v2xs_planner', 0):
       return self._forward_v2xs_planner(bev_feature_grid, image_feature_grid, target_point, ego_vel, command,
-                                        coop_states, coop_mask)
+                                        coop_states, coop_mask, fused_features=fused_features,
+                                        target_point_next=target_point_next)
 
     pred_wp = None
     pred_target_speed = None
@@ -784,7 +787,7 @@ class LidarCenterNet(nn.Module):
       pred_bounding_box, attention_weights, pred_wp_1, selected_path
 
   def _forward_v2xs_planner(self, bev_feature_grid, image_feature_grid, target_point, ego_vel, command, coop_states,
-                            coop_mask, splat_off=False):
+                            coop_mask, splat_off=False, fused_features=None, target_point_next=None):
     """HANDOVER 15041 planner path; returns the same 10-tuple as forward (pred_target_speed = logits)."""
     from v2xstate_head import tfpp_occupancy_inputs   # pylint: disable=import-outside-toplevel
     pl = self.v2xs_planner
@@ -797,7 +800,15 @@ class LidarCenterNet(nn.Module):
     tokens = mask = None
     if pl.use_tokens and coop_states is not None:
       tokens, mask = coop_states, coop_mask
-    self._v2xs = pl(bev_feature_grid, pl.occupancy(objects, drivable, tp), state, tp, tokens, mask, splat_off=splat_off)
+    extra = {}
+    if pl.context_dim > 0:   # F1
+      assert fused_features is not None, 'v2xs_context_kv needs fused_features'
+      extra['context'] = fused_features
+    if pl.extra_tp:   # F2 (next target point only)
+      assert target_point_next is not None, 'v2xs_status_kv needs target_point_next'
+      extra['target_point_next'] = target_point_next[:, :2]
+    self._v2xs = pl(bev_feature_grid, pl.occupancy(objects, drivable, tp), state, tp, tokens, mask, splat_off=splat_off,
+                    **extra)
     pred_semantic = self.semantic_decoder(image_feature_grid) if self.config.use_semantic else None
     pred_depth = torch.sigmoid(self.depth_decoder(image_feature_grid)).squeeze(1) if self.config.use_depth else None
     return None, self._v2xs['speed_logits'], self._v2xs['checkpoints'], pred_semantic, pred_bev_semantic, pred_depth, \

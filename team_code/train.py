@@ -156,6 +156,10 @@ def main():
   parser.add_argument('--v2xs_splat_sigma', type=float, default=config.v2xs_splat_sigma)
   parser.add_argument('--v2xs_traj_decoder', type=str, default=config.v2xs_traj_decoder, choices=['direct', 'gru'],
                       help="'gru' = HANDOVER 15428 F3: traj_points queries -> TF++'s target-point GRU + cumulative sum.")
+  parser.add_argument('--v2xs_context_kv', type=int, default=config.v2xs_context_kv,
+                      help='HANDOVER 15428 F1 on TF++: fused_features in the V2XState planner decoder K/V.')
+  parser.add_argument('--v2xs_status_kv', type=int, default=config.v2xs_status_kv,
+                      help='HANDOVER 15428 F2 on TF++: next target point in the V2XState planner decoder K/V.')
   parser.add_argument('--use_v2x_bev', type=int, default=config.use_v2x_bev,
                       help='Late fusion: rasterise the received vehicle states into extra lidar-BEV channels (input level, no decoder tokens).')
   parser.add_argument('--v2x_freeze_base', type=int, default=config.v2x_freeze_base,
@@ -908,7 +912,7 @@ class Engine(object):
         out[f'loss_kd_{name}_ts'] = 0.0 * s_ts.sum(); out[f'loss_kd_{name}_ck'] = 0.0 * s_ck.sum()
         continue
       kw = dict(rgb=rgb[sel], lidar_bev=lidar[sel], target_point=target_point[sel], ego_vel=ego_vel[sel], command=command[sel],
-                target_point_next=target_point_next[sel] if self.config.two_tp_input else None)
+                target_point_next=target_point_next[sel] if (self.config.two_tp_input or getattr(self.config, 'v2xs_status_kv', 0)) else None)
       if role == 'plugin':
         kw.update(coop_states=coop_states[sel], coop_mask=coop_mask[sel])
       with torch.no_grad():
@@ -1064,7 +1068,7 @@ class Engine(object):
                           target_point=target_point,
                           ego_vel=ego_vel,
                           command=command,
-                          target_point_next=target_point_next if self.config.two_tp_input else None,
+                          target_point_next=target_point_next if (self.config.two_tp_input or getattr(self.config, 'v2xs_status_kv', 0)) else None,
                           coop_states=coop_states,
                           coop_mask=coop_mask,
                           also_sensor_only=bool(getattr(self.config, 'v2x_dual_head', 0)) and not validation,

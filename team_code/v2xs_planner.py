@@ -27,7 +27,7 @@ Base = the same module with use_tokens=False: no token encoder, no cross-attenti
 Opt-in additions (HANDOVER 15428 fixes, approved by the user 2026-12-05; all off by default, so v2 checkpoints load strict):
   F1 context_dim > 0: the host's fused bottleneck feature (B, context_dim, h, w), 1x1-projected + 2D sine PE, joins the
      decoder K/V (LEAD: the 512-ch bev_features its own PlanningDecoder reads).
-  F2 extra_tp: previous / next target point tokens (metres / 32) join the K/V; radar_dim > 0: the host's radar query
+  F2 extra_tp: previous (if given; TF++ has none) / next target point tokens (metres / 32) join the K/V; radar_dim > 0: the host's radar query
      features (B, Q, radar_dim) + an MLP encoding of their (x, y) / 32 join the K/V (LEAD: 20 radar queries).
   F3 traj_decoder='gru': traj_points trajectory queries instead of one; their decoder outputs drive a GRU whose initial
      hidden state is Linear(target point), each step regresses a 2D offset, cumulative sum -> checkpoints (TF++'s
@@ -281,8 +281,9 @@ class V2XSPlanner(nn.Module):
       memory.append(c.flatten(2).transpose(1, 2) + sine_pos_2d(self.d_model, ch, cw, c.device, c.dtype)[None]
                     + self.type_embedding_extra.weight[0])
     if self.extra_tp:   # F2
-      assert target_point_previous is not None and target_point_next is not None
-      memory.append(self.tp_extra_encoder(target_point_previous.float()[:, None, :2] / 32.0) + self.type_embedding_extra.weight[1])
+      assert target_point_next is not None, 'extra_tp needs target_point_next'
+      if target_point_previous is not None:   # TF++ has no previous target point: only the next one joins the K/V
+        memory.append(self.tp_extra_encoder(target_point_previous.float()[:, None, :2] / 32.0) + self.type_embedding_extra.weight[1])
       memory.append(self.tp_extra_encoder(target_point_next.float()[:, None, :2] / 32.0) + self.type_embedding_extra.weight[2])
     if self.radar_dim > 0:   # F2
       assert radar_features is not None and radar_xy is not None

@@ -900,6 +900,8 @@ class GlobalConfig:
     self.use_v2xs_planner = 0
     self.v2xs_splat_sigma = 2.0   # metres, isotropic Gaussian of the token splat
     self.v2xs_traj_decoder = 'direct'   # 'gru': HANDOVER 15428 F3 (TF++'s target-point GRU + cumsum on 10 trajectory queries)
+    self.v2xs_context_kv = 0   # 15428 F1 on TF++: the backbone's fused_features (num_features ch) join the decoder K/V
+    self.v2xs_status_kv = 0    # 15428 F2 on TF++: the next target point joins the K/V (no previous tp, no radar in TF++)
     self.v2xstate_temperature = 0.5
     self.v2xstate_mask_weight = 0.02       # relative to loss_checkpoint 1.0, as in the original (attention_mask_weight)
     self.v2xstate_gate_weight = 0.05       # gate_prior_weight

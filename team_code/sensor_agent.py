@@ -656,7 +656,7 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
 
     result['target_point'] = ego_target_point
 
-    if self.config.two_tp_input:
+    if (self.config.two_tp_input or getattr(self.config, 'v2xs_status_kv', 0)):
       ego_target_point_next = t_u.inverse_conversion_2d(target_point_next[:2], result['gps'], result['compass'])
       ego_target_point_next = torch.from_numpy(ego_target_point_next[np.newaxis]).to(self.device, dtype=torch.float32)
       result['target_point_next'] = ego_target_point_next
@@ -894,7 +894,7 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
           rgb=tick_data['rgb'],
           lidar_bev=lidar_bev,
           target_point=tick_data['target_point'],
-          target_point_next=tick_data['target_point_next'] if self.config.two_tp_input else None,
+          target_point_next=tick_data['target_point_next'] if (self.config.two_tp_input or getattr(self.config, 'v2xs_status_kv', 0)) else None,
           ego_vel=velocity,
           command=tick_data['command'],
           coop_states=coop_states,
