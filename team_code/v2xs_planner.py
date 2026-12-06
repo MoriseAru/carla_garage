@@ -30,7 +30,7 @@ Opt-in additions (HANDOVER 15428 fixes, approved by the user 2026-12-05; all off
   F2 extra_tp: previous (if given; TF++ has none) / next target point tokens (metres / 32) join the K/V; radar_dim > 0: the host's radar query
      features (B, Q, radar_dim) + an MLP encoding of their (x, y) / 32 join the K/V (LEAD: 20 radar queries).
   F3 traj_decoder='gru': traj_points trajectory queries instead of one; their decoder outputs drive a GRU whose initial
-     hidden state is Linear(target point), each step regresses a 2D offset, cumulative sum -> checkpoints (TF++'s
+     hidden state is Linear(gru_tp_scale * target point; 1.0 = TF++, LEAD 1/32), each step regresses a 2D offset, cumulative sum -> checkpoints (TF++'s
      GRUWaypointsPredictorInterFuser, gru_hidden 64).
 """
 import math
@@ -98,7 +98,7 @@ class V2XSPlanner(nn.Module):
                d_model=256, num_layers=6, num_heads=8, num_basis=4, basis_temperature=0.5, state_hidden_dim=96,
                num_commands=7, gate_prior_alpha=0.9, gate_prior_sigma=0.7, occupancy_channels=6, v2x_k=16, state_dim=7,
                token_xy_scale=32.0, splat_sigma=2.0, max_range=None, context_dim=0, extra_tp=False, radar_dim=0,
-               traj_decoder='direct', gru_hidden=64):
+               traj_decoder='direct', gru_hidden=64, gru_tp_scale=1.0):
     super().__init__()
     self.use_tokens, self.num_basis, self.num_commands, self.traj_points = bool(use_tokens), num_basis, num_commands, traj_points
     self.basis_temperature, self.gate_prior_alpha, self.gate_prior_sigma = basis_temperature, gate_prior_alpha, max(gate_prior_sigma, 1e-3)
@@ -162,6 +162,7 @@ class V2XSPlanner(nn.Module):
     self.decoder = nn.TransformerDecoder(layer, num_layers=num_layers, norm=nn.LayerNorm(d_model))
     assert traj_decoder in ('direct', 'gru'), traj_decoder
     self.traj_decoder = traj_decoder
+    self.gru_tp_scale = float(gru_tp_scale)   # F3 h0 input scale; 1.0 = TF++'s raw metres, LEAD uses 1/32
     n_traj_q = 1 if traj_decoder == 'direct' else traj_points
     self.queries = nn.Parameter(torch.zeros(1, 1 + n_traj_q, d_model))   # [speed, trajectory x n_traj_q]
     nn.init.normal_(self.queries, std=0.02)
@@ -297,7 +298,7 @@ class V2XSPlanner(nn.Module):
     if self.traj_decoder == 'direct':
       checkpoints = self.traj_head(out_q[:, 1]).view(bs, self.traj_points, 2)
     else:   # F3: TF++ GRUWaypointsPredictorInterFuser on the traj_points trajectory queries
-      h0 = self.traj_tp_encoder(target_point.float()[:, :2])[None]
+      h0 = self.traj_tp_encoder(target_point.float()[:, :2] * self.gru_tp_scale)[None]
       seq, _ = self.traj_gru(out_q[:, 1:], h0.contiguous())
       checkpoints = torch.cumsum(self.traj_out(seq), dim=1)
     out = dict(checkpoints=checkpoints, speed_logits=speed_logits, gate=gate, attention=attention,
